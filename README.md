@@ -61,15 +61,13 @@ Options:
       --path-prefix <path>   Specify a path prefix
       --hidden <value>       Hide paths from directory listings, e.g. tmp,*.log,*.lock
   -a, --auth <rules>         Add auth roles, e.g. user:pass@/dir1:rw,/dir2
-      --tokengen-secret <secret>
-                             Secret used to sign share tokens; random per start if omitted
   -A, --allow-all            Allow all operations
       --allow-upload         Allow upload files/folders
       --allow-delete         Allow delete files/folders
       --allow-search         Allow search files/folders
+      --allow-symlink        Allow symlink to files/folders outside root directory
       --allow-archive        Allow download folders as archive file
       --allow-hash           Allow ?hash query to get file sha256 hash
-      --external-symlinks    Follow symlinks to targets outside the serve root
       --enable-cors          Enable CORS, sets `Access-Control-Allow-Origin: *`
       --render-index         Serve index.html when requesting a directory, returns 404 if not found index.html
       --render-try-index     Serve index.html when requesting a directory, returns directory listing if not found index.html
@@ -78,7 +76,6 @@ Options:
       --log-format <format>  Customize http log format
       --log-file <file>      Specify the file to save logs to, other than stdout/stderr
       --compress <level>     Set zip compress level [default: low] [possible values: none, low, medium, high]
-      --set <key=value>      Set advanced options, e.g. --set sort=mtime --set order=desc (`--set help` to list)
       --completions <shell>  Print shell completion script for <shell> [possible values: bash, elvish, fish, powershell, zsh]
       --tls-cert <path>      Path to an SSL/TLS certificate to serve with HTTPS
       --tls-key <path>       Path to the SSL/TLS certificate's private key
@@ -248,11 +245,7 @@ dufs -a user:pass@/:rw,/dir1 -a @/
 - `-a user:pass@/:rw,/dir1`: `user` has read-write permissions for `/*`, has read-only permissions for `/dir1/*`.
 - `-a @/`: All paths is publicly accessible, everyone can view/download it.
 
-Recursive operations respect nested rules: deleting or moving a directory is refused when its subtree contains a path with stricter permissions. An account with `:rw` on `/` can therefore not remove or relocate a child that is restricted to `:ro` through `DELETE /` or a directory `MOVE`. Such a refusal returns `403 Forbidden` with `X-Dufs-Error-Code: readonly-descendant`; a plain permission denial returns `X-Dufs-Error-Code: forbidden`.
-
 **Auth permissions are restricted by dufs global permissions.** If dufs does not enable upload permissions via `--allow-upload`, then the account will not have upload permissions even if it is granted `read-write`(`:rw`) permissions.
-
-Permissions are evaluated against both the request path and the canonical path it resolves to through symbolic links; a link cannot grant more access than its target. See [SECURITY.md](SECURITY.md) for the detailed rules.
 
 #### Hashed Password
 
@@ -276,28 +269,6 @@ Two important things for hashed passwords:
 
 1. Dufs only supports sha-512 hashed passwords, so ensure that the password string always starts with `$6$`.
 2. Digest authentication does not function properly with hashed passwords.
-
-#### Share Token
-
-Create a share token for a file with `?tokengen` to allow temporary access to that file without credentials:
-
-```sh
-# Generate a token (requires authentication)
-TOKEN=$(curl -sS -u admin:admin 'http://127.0.0.1:5000/file.txt?tokengen')
-
-# Access the file with the token, no credentials required
-curl "http://127.0.0.1:5000/file.txt?token=$TOKEN"
-```
-
-- **Scope**: valid only for GET/HEAD requests to that exact path; cannot create new tokens.
-- **Derivation**:
-  ```text
-  secret_hash = SHA-256("dufs-tokengen-secret-v1\0" + secret)
-  signing_key = SHA-256("dufs-tokengen-key-v1\0" + secret_hash + len(user) + user + len(pass) + pass)
-  sig   = Ed25519-Sign(signing_key, path + ":" + exp)
-  token = hex(sig + exp + user)
-  ```
-- **Secret**: configure with `--tokengen-secret`, `DUFS_TOKENGEN_SECRET`, or `tokengen-secret`. A random secret is generated at startup if omitted; changing the secret or the account password invalidates existing tokens.
 
 
 ### Hide Paths
@@ -377,15 +348,13 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --path-prefix <path>    DUFS_PATH_PREFIX=/dufs
     --hidden <value>        DUFS_HIDDEN=tmp,*.log,*.lock
 -a, --auth <rules>          DUFS_AUTH="admin:admin@/:rw|@/" 
-    --tokengen-secret <secret>
-                            DUFS_TOKENGEN_SECRET=...
 -A, --allow-all             DUFS_ALLOW_ALL=true
     --allow-upload          DUFS_ALLOW_UPLOAD=true
     --allow-delete          DUFS_ALLOW_DELETE=true
     --allow-search          DUFS_ALLOW_SEARCH=true
+    --allow-symlink         DUFS_ALLOW_SYMLINK=true
     --allow-archive         DUFS_ALLOW_ARCHIVE=true
     --allow-hash            DUFS_ALLOW_HASH=true
-    --external-symlinks     DUFS_EXTERNAL_SYMLINKS=true
     --enable-cors           DUFS_ENABLE_CORS=true
     --render-index          DUFS_RENDER_INDEX=true
     --render-try-index      DUFS_RENDER_TRY_INDEX=true
@@ -394,7 +363,6 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --log-format <format>   DUFS_LOG_FORMAT=""
     --log-file <file>       DUFS_LOG_FILE=./dufs.log
     --compress <compress>   DUFS_COMPRESS=low
-    --set <key=value>       DUFS_SET="sort=mtime,order=desc"
     --tls-cert <path>       DUFS_TLS_CERT=cert.pem
     --tls-key <path>        DUFS_TLS_KEY=key.pem
 ```
@@ -418,12 +386,11 @@ auth:
   - admin:admin@/:rw
   - user:pass@/src:rw,/share
   - '@/'  # According to the YAML spec, quoting is required.
-tokengen-secret: change-me-to-a-long-random-string
 allow-all: false
 allow-upload: true
 allow-delete: true
 allow-search: true
-external-symlinks: true
+allow-symlink: true
 allow-archive: true
 allow-hash: true
 enable-cors: true
@@ -434,58 +401,9 @@ assets: ./assets/
 log-format: '$remote_addr "$request" $status $http_user_agent'
 log-file: ./dufs.log
 compress: low
-set:
-  sort: name
-  order: asc
-  token-expiration: 3d
-  digest-auth-timeout: 1h
-  upload-concurrency: 1
-  edit-max-size: 4m
-  resumable-upload-min-size: 20m
-  search-max-results: 0
-  search-max-entries: 0
-  search-timeout: 0
 tls-cert: tests/data/cert.pem
 tls-key: tests/data/key_pkcs1.pem
 ```
-
-### Advanced Settings
-
-Advanced settings can be set without adding dedicated CLI flags:
-
-- CLI: `--set key=value` (repeatable, or comma-separated)
-- Environment: `DUFS_SET="key=value,key2=value2"`
-- Configuration file: under the `set:` block
-
-```sh
-dufs -A --set sort=mtime --set order=desc --set token-expiration=7d --set upload-concurrency=4 /data
-dufs --set sort=size,order=desc /data
-dufs --set help  # list all advanced settings
-```
-
-| key | default | description |
-| --- | --- | --- |
-| `sort` | `name` | Default directory listing sort: `name`, `mtime`, `size` |
-| `order` | `asc` | Default directory listing order: `asc`, `desc` |
-| `token-expiration` | `3d` | Share token expiration time |
-| `digest-auth-timeout` | `1h` | Digest auth nonce timeout |
-| `upload-concurrency` | `1` | Max concurrent browser uploads |
-| `edit-max-size` | `4m` | Max editable text file size |
-| `resumable-upload-min-size` | `20m` | Min size to retain failed uploads for resuming |
-| `search-max-results` | `0` | Max search results returned; `0` for unlimited |
-| `search-max-entries` | `0` | Max directory entries visited by a search; `0` for unlimited |
-| `search-timeout` | `0` | Max search duration; `0` for unlimited |
-| `max-connections` | `1024` | Max simultaneous connections across all listeners; `0` for unlimited |
-| `header-read-timeout` | `30s` | Max duration to detect protocol and read HTTP/1 request headers; `0` to disable |
-| `tls-handshake-timeout` | `10s` | Max duration of TLS handshake; `0` to disable |
-
-Durations use units `ms`/`s`/`m`/`h`/`d` and may be combined, e.g. `3d`, `8h`, `5m30s`.
-Sizes use units `b`/`k`/`m`/`g`/`t` (1024-based), e.g. `4m`, `20m`, `1g`.
-Search limits are disabled by default. When a configured limit is reached, the search stops immediately and responses mark the result as possibly incomplete (`search_truncated` / `search_truncated_reason` in JSON and embedded page data, `X-Dufs-Search-Truncated` header, and a notice in the UI). This marker means the search stopped at a configured limit, not that an omitted match is known to exist; for example, reaching `search-max-results` marks the response even if the directory contains exactly that many matches.
-
-Advanced keys must be placed under `set:` in the configuration file; using them as top-level keys is reported as an error.
-
-Request query parameters such as `?sort=size&order=desc` still override the configured sort default for that request.
 
 ### Customize UI
 
@@ -507,13 +425,18 @@ Your assets folder must contains a `index.html` file.
 
 > A customized 404.html page is also supported.
 
-Third-party Web UI projects can be found via the [`dufs-webui`](https://github.com/search?q=topic%3Adufs-webui&type=repositories) topic on GitHub, such as [dufs-material-assets](https://github.com/TransparentLC/dufs-material-assets).
+Here are some Third-party customize UI project:
+
+- https://github.com/TransparentLC/dufs-material-assets
+- https://github.com/cercky/dufs_web
+- https://github.com/52funny/dufs-tabler-web
+- https://github.com/mikigo/dufs-shadcn-assets
 
 </details>
 
 ## License
 
-Copyright (c) 2022-2027 dufs-developers.
+Copyright (c) 2022-2024 dufs-developers.
 
 dufs is made available under the terms of either the MIT License or the Apache License 2.0, at your option.
 

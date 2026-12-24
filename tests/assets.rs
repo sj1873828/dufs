@@ -344,9 +344,8 @@ fn asset_drive_relative_path_is_not_served(tmpdir: TempDir, port: Port) -> Resul
 
     let url = format!("http://localhost:{port}/__dufs_v{ver}__/{drive}canary.txt");
     let resp = reqwest::blocking::get(&url)?;
-    // Rejected as invalid path syntax, and never the canary that lives outside
-    // the assets directory.
-    assert_eq!(resp.status(), 400);
+    // Not found, and never the canary that lives outside the assets directory.
+    assert_eq!(resp.status(), 404);
     assert_ne!(resp.text()?, "canary-secret");
 
     child.kill()?;

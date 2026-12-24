@@ -1,13 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use headers::LastModified;
-use unicode_casefold::UnicodeCaseFold;
-use unicode_normalization::UnicodeNormalization;
 
 #[cfg(feature = "tls")]
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -25,12 +21,6 @@ pub fn unix_now() -> Duration {
         .unwrap_or_default()
 }
 
-/// `LastModified::from` panics outside 1970..10000, so skip such times.
-pub fn to_last_modified(mtime: SystemTime) -> Option<LastModified> {
-    let secs = mtime.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    (secs < 253_402_300_800).then(|| LastModified::from(mtime))
-}
-
 pub fn encode_uri(v: &str) -> String {
     let parts: Vec<_> = v.split('/').map(urlencoding::encode).collect();
     parts.join("/")
@@ -40,197 +30,6 @@ pub fn decode_uri(v: &str) -> Option<Cow<'_, str>> {
     percent_encoding::percent_decode(v.as_bytes())
         .decode_utf8()
         .ok()
-}
-
-/// Whether `value` uses NTFS alternate data stream syntax.
-///
-/// On Windows `:` in a path component addresses an alternate data stream
-/// (`file:stream`, `file:stream:$DATA`, `file::$DATA`, ...). dufs does not
-/// support ADS paths: they are filesystem aliases of their base entry and must
-/// never bypass the base entry's path rules. Rejecting every component that
-/// contains `:` removes that alias surface before authorization. Other
-/// platforms allow `:` in ordinary file names and are unaffected.
-pub fn contains_ntfs_stream_syntax(value: &str) -> bool {
-    cfg!(windows) && value.contains(':')
-}
-
-/// Whether a single path component is safe to create on the current platform.
-///
-/// Existing directory entries are matched exactly by the caller instead. This
-/// check only applies to names that do not exist yet, where Win32 would
-/// otherwise silently rewrite the name (`foo.` -> `foo`), address a device
-/// (`NUL`) or treat a colon as an alternate data stream.
-pub fn is_valid_new_component(value: &str) -> bool {
-    if value.is_empty() || value == "." || value == ".." || value.contains('\0') {
-        return false;
-    }
-    if !cfg!(windows) {
-        return true;
-    }
-    if value.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*']) {
-        return false;
-    }
-    if value.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    if value.ends_with('.') || value.ends_with(' ') {
-        return false;
-    }
-    !is_windows_reserved_name(value)
-}
-
-/// Whether a name is a Win32 reserved device name, with or without extension.
-pub fn is_windows_reserved_name(value: &str) -> bool {
-    let stem = value
-        .split('.')
-        .next()
-        .unwrap_or(value)
-        .trim_end_matches(' ');
-    let stem = stem.to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    let rest = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"));
-    matches!(
-        rest,
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-    )
-}
-
-/// Best-effort key for detecting common name collisions in configuration and
-/// archive paths.
-///
-/// This is not a complete model of any filesystem's name lookup rules and is
-/// not used to authorize requests. Filesystems also fold or normalize names in
-/// ways not represented here (for example ext4/f2fs casefold removal of
-/// Default_Ignorable_Code_Point characters), and those limits are documented
-/// in SECURITY.md.
-pub fn name_collision_key(value: &str) -> String {
-    let normalized: String = value.nfc().collect();
-    let folded: String = normalized.as_str().case_fold().collect();
-    let normalized: String = folded.nfc().collect();
-    normalized.trim_end_matches(['.', ' ']).to_string()
-}
-
-/// Whether two path component names may collide under the best-effort key
-/// above. Used to reject obviously ambiguous authorization rules and duplicate
-/// archive entries; it is not a security boundary for filesystem aliases.
-pub fn names_conflict(a: &str, b: &str) -> bool {
-    a == b || name_collision_key(a) == name_collision_key(b) || a.eq_ignore_ascii_case(b)
-}
-
-/// Map filesystem entry names into a portable ZIP name space.
-///
-/// Raw Unix names can contain backslashes, colons, control characters and
-/// trailing dots; extractors on Windows would turn those into separators,
-/// alternate data streams, device names or silently rewritten names. Names
-/// that collide under Unicode normalization/case folding would overwrite each
-/// other on common extractor filesystems. Unsafe bytes are percent-encoded and
-/// collisions are given a deterministic suffix.
-pub struct ArchivePathMapper {
-    dirs: HashMap<String, String>,
-    used: HashSet<String>,
-}
-
-impl ArchivePathMapper {
-    pub fn new() -> Self {
-        let mut dirs = HashMap::new();
-        dirs.insert(String::new(), String::new());
-        Self {
-            dirs,
-            used: HashSet::new(),
-        }
-    }
-
-    pub fn map_entry(&mut self, relative: &str, is_dir: bool) -> String {
-        let relative = relative.trim_matches('/');
-        if relative.is_empty() {
-            return String::new();
-        }
-        if is_dir {
-            return self.map_dir(relative);
-        }
-        let parent_rel = relative.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        let leaf = relative.rsplit('/').next().unwrap_or(relative);
-        let parent = self.map_dir(parent_rel);
-        let leaf = archive_safe_component(leaf);
-        self.unique_name(&parent, &leaf)
-    }
-
-    fn map_dir(&mut self, relative: &str) -> String {
-        if let Some(existing) = self.dirs.get(relative) {
-            return existing.clone();
-        }
-        let parent_rel = relative.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        let leaf = relative.rsplit('/').next().unwrap_or(relative);
-        let parent = self.map_dir(parent_rel);
-        let leaf = archive_safe_component(leaf);
-        let mapped = self.unique_name(&parent, &leaf);
-        self.dirs.insert(relative.to_string(), mapped.clone());
-        mapped
-    }
-
-    fn unique_name(&mut self, parent: &str, leaf: &str) -> String {
-        let mut candidate = join_archive_path(parent, leaf);
-        let mut index = 1;
-        while !self.used.insert(name_collision_key(&candidate)) {
-            candidate = join_archive_path(parent, &format!("{leaf}~{index}"));
-            index += 1;
-        }
-        candidate
-    }
-}
-
-pub fn join_archive_path(parent: &str, leaf: &str) -> String {
-    if parent.is_empty() {
-        leaf.to_string()
-    } else {
-        format!("{parent}/{leaf}")
-    }
-}
-
-pub fn archive_safe_component(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let trailing_start = chars
-        .iter()
-        .rposition(|c| *c != '.' && *c != ' ')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let mut output = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        let unsafe_char =
-            matches!(c, '\\' | ':' | '/' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control();
-        let edge_dot_or_space = (c == '.' || c == ' ') && (i == 0 || i >= trailing_start);
-        if unsafe_char || edge_dot_or_space || c == '%' {
-            let mut buf = [0u8; 4];
-            for byte in c.encode_utf8(&mut buf).as_bytes() {
-                output.push_str(&format!("%{byte:02X}"));
-            }
-        } else {
-            output.push(c);
-        }
-    }
-    if output.is_empty() || output == "." || output == ".." {
-        output = "%2E".repeat(output.len().max(1));
-    }
-    if is_windows_reserved_name(&output) {
-        if let Some(first) = output.chars().next() {
-            let mut buf = [0u8; 4];
-            let encoded = first
-                .encode_utf8(&mut buf)
-                .as_bytes()
-                .iter()
-                .map(|b| format!("%{b:02X}"))
-                .collect::<String>();
-            output = format!("{encoded}{}", &output[first.len_utf8()..]);
-        }
-    }
-    output
 }
 
 pub fn get_file_name(path: &Path) -> &str {
@@ -313,20 +112,12 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
         let (start, end) = range.trim().split_once('-')?;
         let item = if start.is_empty() {
             let offset = end.parse::<u64>().ok()?;
-            // A zero-length suffix range is unsatisfiable.
-            if offset == 0 {
+            // A zero-length suffix range is unsatisfiable and, on an empty
+            // file, `size - 1` would underflow.
+            if offset == 0 || offset > size {
                 return None;
             }
-            // A zero-length representation has no representable byte range
-            // (`size - 1` would also underflow). The file-serving path ignores
-            // Range entirely for zero-length representations (RFC 9110 §14.2),
-            // so this only affects callers such as X-Update-Range.
-            if size == 0 {
-                return None;
-            }
-            // RFC 9110 §14.1.2: a suffix longer than the representation
-            // selects the whole representation.
-            (size.saturating_sub(offset), size - 1)
+            (size - offset, size - 1)
         } else {
             let start = start.parse::<u64>().ok()?;
             if start >= size {
@@ -356,79 +147,13 @@ pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
 }
 
 pub fn is_ipv6_available() -> bool {
-    std::net::TcpListener::bind("[::]:0").is_ok() && std::net::TcpListener::bind("[::1]:0").is_ok()
+    use socket2::{Domain, Protocol, Socket, Type};
+    Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_archive_safe_names() {
-        assert_eq!(archive_safe_component("normal.txt"), "normal.txt");
-        assert_eq!(archive_safe_component("a\\b.txt"), "a%5Cb.txt");
-        assert_eq!(archive_safe_component("a:b"), "a%3Ab");
-        assert_eq!(archive_safe_component("trail."), "trail%2E");
-        assert_eq!(archive_safe_component("CON"), "%43ON");
-        assert_eq!(archive_safe_component("line\nbreak"), "line%0Abreak");
-        assert_eq!(archive_safe_component("100%"), "100%25");
-    }
-
-    #[test]
-    fn test_archive_path_mapper_dedupes() {
-        let mut mapper = ArchivePathMapper::new();
-        assert_eq!(mapper.map_entry("Dir/file.txt", false), "Dir/file.txt");
-        assert_eq!(mapper.map_entry("dir/file.txt", false), "dir~1/file.txt");
-        assert_eq!(mapper.map_entry("DIR", true), "DIR~2");
-        assert_eq!(mapper.map_entry("DIR/x", false), "DIR~2/x");
-        assert_eq!(mapper.map_entry("café", false), "café");
-        assert_eq!(mapper.map_entry("cafe\u{301}", false), "cafe\u{301}~1");
-    }
-
-    #[test]
-    fn test_name_conflicts() {
-        assert!(names_conflict("Foo", "foo"));
-        assert!(names_conflict("café", "cafe\u{301}"));
-        assert!(names_conflict("CON", "CON."));
-        assert!(!names_conflict("a", "b"));
-        // Full Unicode case folding, not just lowercase()
-        for (a, b) in [
-            ("Σ", "σ"),
-            ("Σ", "ς"),
-            ("σ", "ς"),
-            ("s", "ſ"),
-            ("µ", "μ"),
-            ("µ", "Μ"),
-            ("ß", "ss"),
-            ("ﬀ", "ff"),
-        ] {
-            assert!(names_conflict(a, b), "{a} / {b}");
-            assert_eq!(name_collision_key(a), name_collision_key(b), "{a} / {b}");
-        }
-    }
-
-    #[test]
-    fn test_archive_path_mapper_casefold_dedupes() {
-        let mut mapper = ArchivePathMapper::new();
-        assert_eq!(mapper.map_entry("Σ", false), "Σ");
-        assert_eq!(mapper.map_entry("ς", false), "ς~1");
-        assert_eq!(mapper.map_entry("s", false), "s");
-        assert_eq!(mapper.map_entry("ſ", false), "ſ~1");
-        assert_eq!(mapper.map_entry("µ", false), "µ");
-        assert_eq!(mapper.map_entry("μ", false), "μ~1");
-    }
-
-    #[test]
-    fn test_windows_reserved_name() {
-        for name in [
-            "CON", "con.txt", "NUL", "COM1", "lpt9.log", "COM¹", "CONOUT$",
-        ] {
-            assert!(is_windows_reserved_name(name), "{name}");
-        }
-        for name in ["console", "COM0", "file.txt", "NUL2"] {
-            assert!(!is_windows_reserved_name(name), "{name}");
-        }
-    }
 
     #[test]
     fn test_glob_key() {
@@ -480,14 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn test_to_last_modified_out_of_range() {
-        assert!(to_last_modified(UNIX_EPOCH).is_some());
-        assert!(to_last_modified(UNIX_EPOCH - Duration::from_secs(1)).is_none());
-        assert!(to_last_modified(UNIX_EPOCH + Duration::from_secs(253_402_300_799)).is_some());
-        assert!(to_last_modified(UNIX_EPOCH + Duration::from_secs(253_402_300_800)).is_none());
-    }
-
-    #[test]
     fn test_parse_range() {
         assert_eq!(parse_range("bytes=0-499", 500), Some(vec![(0, 499)]));
         assert_eq!(parse_range("bytes=0-", 500), Some(vec![(0, 499)]));
@@ -510,12 +227,7 @@ mod tests {
         assert_eq!(parse_range("bytes=0-5", 5), Some(vec![(0, 4)]));
         assert_eq!(parse_range("bytes=0-9", 5), Some(vec![(0, 4)]));
         assert_eq!(parse_range("bytes=5-", 5), None);
-        // RFC 9110 §14.1.2: a suffix longer than the file selects the whole file
-        assert_eq!(parse_range("bytes=-501", 500), Some(vec![(0, 499)]));
-        assert_eq!(parse_range("bytes=-65536", 18), Some(vec![(0, 17)]));
-        // A zero-length representation has no representable byte range; the
-        // server ignores Range for it and answers 200 (RFC 9110 §14.2).
-        assert_eq!(parse_range("bytes=-5", 0), None);
+        assert_eq!(parse_range("bytes=-501", 500), None);
         assert_eq!(parse_range("bytes=0-199,", 500), None);
         assert_eq!(parse_range("bytes=0-199, 500-", 500), None);
         // a zero-length suffix range is unsatisfiable and must not underflow

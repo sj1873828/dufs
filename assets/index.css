@@ -139,15 +139,6 @@ svg {
   padding: 0 1em;
 }
 
-.search-notice {
-  margin: 0.75em 0;
-  padding: 0.5em 0.75em;
-  border: 1px solid var(--border-primary);
-  border-left: 4px solid #d29922;
-  background-color: var(--bg-secondary);
-  color: var(--text-primary);
-}
-
 .empty-folder {
   font-style: italic;
 }
@@ -243,11 +234,6 @@ svg {
 .action-btn {
   padding-right: 0.3em;
   cursor: pointer;
-}
-
-.action-btn.disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
 }
 
 .uploaders-table {

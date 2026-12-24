@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use jiff::{tz::Offset, ZonedDateTime};
+use chrono::{Local, SecondsFormat};
 
 use crate::{auth::get_auth_user, server::Request, utils::decode_uri};
 
@@ -39,7 +39,9 @@ impl HttpLogger {
                 LogElement::Variable(name) => match name.as_str() {
                     "request" | "request_method" | "request_uri" => {
                         let uri = req.uri().to_string();
-                        let decoded_uri = decode_uri(&uri).map(|s| s.into_owned()).unwrap_or(uri);
+                        let decoded_uri = decode_uri(&uri)
+                            .map(|s| sanitize_log_value(&s))
+                            .unwrap_or_else(|| uri.clone());
                         data.entry("request".to_string())
                             .or_insert_with(|| format!("{} {decoded_uri}", req.method()));
                         data.entry("request_method".to_string())
@@ -58,7 +60,7 @@ impl HttpLogger {
                 },
                 LogElement::Header(name) => {
                     if let Some(value) = req.headers().get(name).and_then(|v| v.to_str().ok()) {
-                        data.insert(name.to_string(), value.to_string());
+                        data.insert(name.to_string(), sanitize_log_value(value));
                     }
                 }
                 LogElement::Literal(_) => {}
@@ -72,13 +74,9 @@ impl HttpLogger {
             return;
         }
         let is_error = err.is_some();
-        let now = ZonedDateTime::now();
-        let time_local = now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string();
-        let time_iso8601 = if now.offset() == Offset::UTC {
-            now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
-        } else {
-            time_local.clone()
-        };
+        let now = Local::now();
+        let time_local = now.to_rfc3339_opts(SecondsFormat::Secs, false);
+        let time_iso8601 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
         let msec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| format!("{:.3}", d.as_secs_f64()))
@@ -89,30 +87,26 @@ impl HttpLogger {
         for element in self.elements.iter() {
             match element {
                 LogElement::Literal(value) => output.push_str(value.as_str()),
-                LogElement::Variable(name) => match name.as_str() {
-                    "time_local" => output.push_str(time_local.as_str()),
-                    "time_iso8601" => output.push_str(time_iso8601.as_str()),
-                    "msec" => output.push_str(msec.as_str()),
-                    "log_level" => output.push_str(log_level),
-                    _ => {
-                        let val = data
-                            .get(name.as_str())
-                            .map(|v| sanitize_log_value(v))
-                            .unwrap_or_else(|| "-".to_string());
-                        output.push_str(&val);
-                    }
-                },
+                LogElement::Variable(name) => {
+                    let resolved = match name.as_str() {
+                        "time_local" => Some(time_local.as_str()),
+                        "time_iso8601" => Some(time_iso8601.as_str()),
+                        "msec" => Some(msec.as_str()),
+                        "log_level" => Some(log_level),
+                        _ => None,
+                    };
+                    let val = resolved
+                        .or_else(|| data.get(name.as_str()).map(|v| v.as_str()))
+                        .unwrap_or("-");
+                    output.push_str(val);
+                }
                 LogElement::Header(name) => {
-                    let val = data
-                        .get(name.as_str())
-                        .map(|v| sanitize_log_value(v))
-                        .unwrap_or_else(|| "-".to_string());
-                    output.push_str(&val);
+                    output.push_str(data.get(name.as_str()).map(|v| v.as_str()).unwrap_or("-"))
                 }
             }
         }
         match err {
-            Some(err) => emit_http_access(&format!("{output} {}", sanitize_log_value(&err)), true),
+            Some(err) => emit_http_access(&format!("{output} {err}"), true),
             None => emit_http_access(&output, false),
         }
     }
@@ -167,7 +161,7 @@ impl FromStr for HttpLogger {
     }
 }
 
-pub(crate) fn sanitize_log_value(s: &str) -> String {
+fn sanitize_log_value(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
             '\\' => vec!['\\', '\\'],

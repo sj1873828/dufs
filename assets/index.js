@@ -4,10 +4,6 @@
  * @property {string} name
  * @property {number} mtime
  * @property {number} size
- * @property {string|null} etag
- * @property {boolean} allow_upload
- * @property {boolean} allow_delete
- * @property {boolean} readonly_descendant
  */
 
 /**
@@ -24,8 +20,6 @@
  * @property {string} user
  * @property {boolean} dir_exists
  * @property {string} editable
- * @property {boolean} [search_truncated]
- * @property {"max_results" | "max_entries" | "timeout"} [search_truncated_reason]
  */
 
 var DUFS_MAX_UPLOADINGS = 1;
@@ -55,9 +49,6 @@ const IFRAME_FORMATS = [
   ".mp4", ".mov", ".avi", ".wmv", ".flv", ".webm",
   ".mp3", ".ogg", ".wav", ".m4a",
 ];
-
-// Formats that can execute scripts and therefore must be sandboxed
-const IFRAME_SANDBOX_FORMATS = [".svg"];
 
 const MAX_SUBPATHS_COUNT = 1000;
 
@@ -101,10 +92,6 @@ let $emptyFolder;
 /**
  * @type Element
  */
-let $searchNotice;
-/**
- * @type Element
- */
 let $editor;
 /**
  * @type Element
@@ -128,7 +115,8 @@ const beforeUnloadHandler = (event) => {
   }
 };
 
-async function initialize() {
+// Produce table when window loads
+window.addEventListener("DOMContentLoaded", async () => {
   const $indexData = document.getElementById('index-data');
   if (!$indexData) {
     alert("No data");
@@ -136,21 +124,10 @@ async function initialize() {
   }
 
   DATA = JSON.parse(decodeBase64($indexData.innerHTML));
-  if (DATA.upload_concurrency) {
-    DUFS_MAX_UPLOADINGS = DATA.upload_concurrency;
-  }
   DIR_EMPTY_NOTE = PARAMS.q ? 'No results' : DATA.dir_exists ? 'Empty folder' : 'Folder will be created when a file is uploaded';
 
   await ready();
-}
-
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", initialize, {
-    once: true,
-  });
-} else {
-  queueMicrotask(initialize);
-}
+});
 
 async function ready() {
   $pathsTable = document.querySelector(".paths-table");
@@ -158,7 +135,6 @@ async function ready() {
   $pathsTableBody = document.querySelector(".paths-table tbody");
   $uploadersTable = document.querySelector(".uploaders-table");
   $emptyFolder = document.querySelector(".empty-folder");
-  $searchNotice = document.querySelector(".search-notice");
   $editor = document.querySelector(".editor");
   $loginBtn = document.querySelector(".login-btn");
   $logoutBtn = document.querySelector(".logout-btn");
@@ -287,16 +263,7 @@ class Uploader {
           this.complete();
         } else {
           if (ajax.status != 0) {
-            const code = ajax.getResponseHeader("x-dufs-error-code");
-            if (code === "upload-disabled") {
-              this.fail("upload is disabled");
-            } else if (code === "delete-disabled") {
-              this.fail("overwriting is disabled");
-            } else if (code === "readonly-descendant") {
-              this.fail("directory contains read-only entries");
-            } else {
-              this.fail(`${ajax.status} ${ajax.statusText}`);
-            }
+            this.fail(`${ajax.status} ${ajax.statusText}`);
           }
         }
       }
@@ -474,42 +441,12 @@ async function setupIndexPage() {
     setupSearch();
   }
 
-  renderSearchNotice();
   renderPathsTableHead();
   renderPathsTableBody();
 
   if (DATA.user) {
     setupDownloadWithToken();
   }
-}
-
-/**
- * Show an explicit warning when a configured server search limit truncated
- * the result set.
- */
-function renderSearchNotice() {
-  if (!$searchNotice) return;
-  if (!DATA.search_truncated) {
-    $searchNotice.classList.add("hidden");
-    return;
-  }
-  let message;
-  switch (DATA.search_truncated_reason) {
-    case "max_results":
-      message = "Search results may be incomplete because the result limit was reached.";
-      break;
-    case "max_entries":
-      message = "Search results may be incomplete because the directory traversal limit was reached.";
-      break;
-    case "timeout":
-      message = "Search results may be incomplete because the search timed out.";
-      break;
-    default:
-      message = "Search results may be incomplete because a server search limit was reached.";
-      break;
-  }
-  $searchNotice.textContent = `${message} Narrow the query or adjust the server search limits.`;
-  $searchNotice.classList.remove("hidden");
 }
 
 /**
@@ -533,15 +470,13 @@ function renderPathsTableHead() {
       text: "Size",
     }
   ];
-  const currentSort = PARAMS.sort || DATA.sort || "name";
-  const currentOrder = PARAMS.order || DATA.order || "asc";
   $pathsTableHead.insertAdjacentHTML("beforeend", `
     <tr>
       ${headerItems.map(item => {
     let svg = `<svg width="12" height="12" viewBox="0 0 16 16"><path fill-rule="evenodd" d="M11.5 15a.5.5 0 0 0 .5-.5V2.707l3.146 3.147a.5.5 0 0 0 .708-.708l-4-4a.5.5 0 0 0-.708 0l-4 4a.5.5 0 1 0 .708.708L11 2.707V14.5a.5.5 0 0 0 .5.5zm-7-14a.5.5 0 0 1 .5.5v11.793l3.146-3.147a.5.5 0 0 1 .708.708l-4 4a.5.5 0 0 1-.708 0l-4-4a.5.5 0 0 1 .708-.708L4 13.293V1.5a.5.5 0 0 1 .5-.5z"/></svg>`;
     let order = "desc";
-    if (currentSort === item.name) {
-      if (currentOrder === "desc") {
+    if (PARAMS.sort === item.name) {
+      if (PARAMS.order === "desc") {
         order = "asc";
         svg = `<svg width="12" height="12" viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8 1a.5.5 0 0 1 .5.5v11.793l3.146-3.147a.5.5 0 0 1 .708.708l-4 4a.5.5 0 0 1-.708 0l-4-4a.5.5 0 0 1 .708-.708L7.5 13.293V1.5A.5.5 0 0 1 8 1z"/></svg>`
       } else {
@@ -566,15 +501,8 @@ function renderPathsTableBody() {
     if (len > 0) {
       $pathsTable.classList.remove("hidden");
     }
-    // Show an action column when it is available for the current directory or
-    // at least one entry. Rows without permission render the action disabled.
-    const showMove =
-      (DATA.allow_upload && DATA.allow_delete) ||
-      DATA.paths.some((p) => p?.allow_upload && p?.allow_delete);
-    const showDelete =
-      DATA.allow_delete || DATA.paths.some((p) => p?.allow_delete);
     for (let i = 0; i < len; i++) {
-      addPath(DATA.paths[i], i, showMove, showDelete);
+      addPath(DATA.paths[i], i);
     }
   } else {
     $emptyFolder.textContent = DIR_EMPTY_NOTE;
@@ -583,40 +511,18 @@ function renderPathsTableBody() {
 }
 
 /**
- * Render an action button that the current account cannot use.
- * @param {string} icon
- * @param {string} title
- */
-function disabledAction(icon, title) {
-  return `<span class="action-btn disabled" title="${title}" aria-disabled="true">${icon}</span>`;
-}
-
-/**
- * Explain why an entry cannot be modified by the current account.
- * @param {PathItem} file
- * @param {"move" | "delete"} action
- */
-function deniedReason(file, action) {
-  if (file.readonly_descendant) {
-    return "the directory contains read-only entries";
-  }
-  return "the entry is read-only";
-}
-
-/**
  * Add pathitem
  * @param {PathItem} file
  * @param {number} index
- * @param {boolean} showMove
- * @param {boolean} showDelete
  */
-function addPath(file, index, showMove, showDelete) {
+function addPath(file, index) {
   const encodedName = encodedStr(file.name);
   let url = newUrl(file.name);
   let actionDelete = "";
   let actionDownload = "";
   let actionMove = "";
-  let actionEditOrView = "";
+  let actionEdit = "";
+  let actionView = "";
   let isDir = file.path_type.endsWith("Dir");
   if (isDir) {
     url += "/";
@@ -632,36 +538,26 @@ function addPath(file, index, showMove, showDelete) {
       <a class="dlwt" href="${url}" title="Download file" download>${ICONS.download}</a>
     </div>`;
   }
-  const canMove = file.allow_upload && file.allow_delete;
-  const canEdit = !isDir && canMove;
-  if (showMove) {
-    if (canMove) {
+  if (DATA.allow_delete) {
+    if (DATA.allow_upload) {
       actionMove = `<div onclick="movePath(${index})" class="action-btn" id="moveBtn${index}" title="Move & Rename">${ICONS.move}</div>`;
-    } else {
-      actionMove = disabledAction(ICONS.move, `Cannot move: ${deniedReason(file, "move")}`);
+      if (!isDir) {
+        actionEdit = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
+      }
     }
-  }
-  if (showDelete) {
-    if (file.allow_delete) {
-      actionDelete = `
+    actionDelete = `
     <div onclick="deletePath(${index})" class="action-btn" id="deleteBtn${index}" title="Delete">${ICONS.delete}</div>`;
-    } else {
-      actionDelete = disabledAction(ICONS.delete, `Cannot delete: ${deniedReason(file, "delete")}`);
-    }
   }
-  if (!isDir) {
-    if (canEdit) {
-      actionEditOrView = `<a class="action-btn" title="Edit file" target="_blank" href="${url}?edit">${ICONS.edit}</a>`;
-    } else {
-      actionEditOrView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
-    }
+  if (!actionEdit && !isDir) {
+    actionView = `<a class="action-btn" title="View file" target="_blank" href="${url}?view">${ICONS.view}</a>`;
   }
   let actionCell = `
   <td class="cell-actions">
     ${actionDownload}
+    ${actionView}
     ${actionMove}
     ${actionDelete}
-    ${actionEditOrView}
+    ${actionEdit}
   </td>`;
 
   let sizeDisplay = isDir ? formatDirSize(file.size) : formatFileSize(file.size).join(" ");
@@ -681,29 +577,25 @@ function addPath(file, index, showMove, showDelete) {
 }
 
 function setupDropzone() {
-  ["dragover", "dragenter", "dragleave", "drop"].forEach(name => {
+  ["drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop"].forEach(name => {
     document.addEventListener(name, e => {
       e.preventDefault();
       e.stopPropagation();
     });
   });
   document.addEventListener("drop", async e => {
-    const items = e.dataTransfer?.items;
-    if (!items?.length && !e.dataTransfer?.files?.length) return;
-    const entries = [];
-    if (items?.length && items[0].webkitGetAsEntry) {
-      for (let i = 0; i < items.length; i++) {
-        const entry = items[i].webkitGetAsEntry();
-        if (entry) entries.push(entry);
-      }
-    }
-    if (entries.length > 0) {
-      addFileEntries(entries, []);
-    } else {
+    if (!e.dataTransfer.items[0].webkitGetAsEntry) {
       const files = Array.from(e.dataTransfer.files).filter(v => v.size > 0);
       for (const file of files) {
         new Uploader(file, []).upload();
       }
+    } else {
+      const entries = [];
+      const len = e.dataTransfer.items.length;
+      for (let i = 0; i < len; i++) {
+        entries.push(e.dataTransfer.items[i].webkitGetAsEntry());
+      }
+      addFileEntries(entries, []);
     }
   });
 }
@@ -805,31 +697,27 @@ async function setupEditorPage() {
   $download.href = url;
 
   if (DATA.kind == "Edit") {
-    if (DATA.allow_upload && DATA.allow_delete) {
-      const $moveFile = document.querySelector(".move-file");
-      $moveFile.classList.remove("hidden");
-      $moveFile.addEventListener("click", async () => {
-        const query = location.href.slice(url.length);
-        const newFileUrl = await doMovePath(url);
-        if (newFileUrl) {
-          location.href = newFileUrl + query;
-        }
-      });
-    }
+    const $moveFile = document.querySelector(".move-file");
+    $moveFile.classList.remove("hidden");
+    $moveFile.addEventListener("click", async () => {
+      const query = location.href.slice(url.length);
+      const newFileUrl = await doMovePath(url);
+      if (newFileUrl) {
+        location.href = newFileUrl + query;
+      }
+    });
 
-    if (DATA.allow_delete) {
-      const $deleteFile = document.querySelector(".delete-file");
-      $deleteFile.classList.remove("hidden");
-      $deleteFile.addEventListener("click", async () => {
-        const url = baseUrl();
-        const name = baseName(url);
-        await doDeletePath(name, url, () => {
-          location.href = location.href.split("/").slice(0, -1).join("/");
-        });
+    const $deleteFile = document.querySelector(".delete-file");
+    $deleteFile.classList.remove("hidden");
+    $deleteFile.addEventListener("click", async () => {
+      const url = baseUrl();
+      const name = baseName(url);
+      await doDeletePath(name, url, () => {
+        location.href = location.href.split("/").slice(0, -1).join("/");
       });
-    }
+    });
 
-    if (DATA.editable && DATA.allow_upload) {
+    if (DATA.editable) {
       const $saveBtn = document.querySelector(".save-btn");
       $saveBtn.classList.remove("hidden");
       $saveBtn.addEventListener("click", saveChange);
@@ -843,8 +731,7 @@ async function setupEditorPage() {
     const url = baseUrl();
     const ext = extName(baseName(url));
     if (IFRAME_FORMATS.find(v => v === ext)) {
-      const sandbox = IFRAME_SANDBOX_FORMATS.find(v => v === ext) ? " sandbox" : "";
-      $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}"${sandbox} width="100%" height="${window.innerHeight - 100}px"></iframe>`);
+      $notEditable.insertAdjacentHTML("afterend", `<iframe src="${url}" sandbox width="100%" height="${window.innerHeight - 100}px"></iframe>`);
     } else {
       $notEditable.classList.remove("hidden");
       $notEditable.textContent = "Cannot edit because file is too large or binary.";
@@ -853,7 +740,6 @@ async function setupEditorPage() {
   }
 
   $editor.classList.remove("hidden");
-  $editor.readonly = DATA.kind == "View" || !DATA.allow_upload;
   try {
     const res = await fetch(baseUrl());
     await assertResOK(res);
@@ -900,13 +786,7 @@ async function doDeletePath(name, url, cb) {
     await assertResOK(res);
     cb();
   } catch (err) {
-    if (err.code === "readonly-descendant") {
-      alert(`Cannot delete \`${name}\`: the directory contains read-only entries`);
-    } else if (err.code === "delete-disabled") {
-      alert(`Cannot delete \`${name}\`: delete is disabled`);
-    } else {
-      alert(`Cannot delete \`${name}\`, ${err.message}`);
-    }
+    alert(`Cannot delete \`${file.name}\`, ${err.message}`);
   }
 }
 
@@ -957,13 +837,7 @@ async function doMovePath(fileUrl) {
     await assertResOK(res2);
     return newFileUrl;
   } catch (err) {
-    if (err.code === "readonly-descendant") {
-      alert(`Cannot move \`${filePath}\`: the directory contains read-only entries`);
-    } else if (err.code === "upload-disabled" || err.code === "delete-disabled") {
-      alert(`Cannot move \`${filePath}\`: moving is disabled`);
-    } else {
-      alert(`Cannot move \`${filePath}\` to \`${newPath}\`, ${err.message}`);
-    }
+    alert(`Cannot move \`${filePath}\` to \`${newPath}\`, ${err.message}`);
   }
 }
 
@@ -1020,13 +894,7 @@ async function createFolder(name) {
     await assertResOK(res);
     location.href = url;
   } catch (err) {
-    if (err.code === "already-exists") {
-      alert(`Cannot create folder \`${name}\`: it already exists`);
-    } else if (err.code === "upload-disabled") {
-      alert(`Cannot create folder \`${name}\`: upload is disabled`);
-    } else {
-      alert(`Cannot create folder \`${name}\`, ${err.message}`);
-    }
+    alert(`Cannot create folder \`${name}\`, ${err.message}`);
   }
 }
 
@@ -1041,13 +909,7 @@ async function createFile(name) {
     await assertResOK(res);
     location.href = url + "?edit";
   } catch (err) {
-    if (err.code === "upload-disabled") {
-      alert(`Cannot create file \`${name}\`: upload is disabled`);
-    } else if (err.code === "delete-disabled") {
-      alert(`Cannot create file \`${name}\`: delete is disabled`);
-    } else {
-      alert(`Cannot create file \`${name}\`, ${err.message}`);
-    }
+    alert(`Cannot create file \`${name}\`, ${err.message}`);
   }
 }
 
@@ -1169,9 +1031,7 @@ function encodedStr(rawStr) {
 
 async function assertResOK(res) {
   if (!(res.status >= 200 && res.status < 300)) {
-    const err = new Error(await res.text() || `Invalid status ${res.status}`);
-    err.code = res.headers.get("x-dufs-error-code");
-    throw err;
+    throw new Error(await res.text() || `Invalid status ${res.status}`);
   }
 }
 

@@ -1,14 +1,13 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use async_deflate_zip::CompressionLevel;
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command, ValueEnum};
 use clap_complete::{generate, Generator, Shell};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use smart_default::SmartDefault;
 use std::env;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::auth::AccessControl;
 use crate::http_logger::HttpLogger;
@@ -90,14 +89,6 @@ pub fn build_cli() -> Command {
                 .value_name("rules"),
         )
         .arg(
-            Arg::new("tokengen-secret")
-                .env("DUFS_TOKENGEN_SECRET")
-                .hide_env(true)
-                .long("tokengen-secret")
-                .help("Secret used to sign share tokens; random per start if omitted")
-                .value_name("secret"),
-        )
-        .arg(
             Arg::new("auth-method")
                 .hide(true)
                 .env("DUFS_AUTH_METHOD")
@@ -142,6 +133,14 @@ pub fn build_cli() -> Command {
                 .help("Allow search files/folders"),
         )
         .arg(
+            Arg::new("allow-symlink")
+                .env("DUFS_ALLOW_SYMLINK")
+				.hide_env(true)
+                .long("allow-symlink")
+                .action(ArgAction::SetTrue)
+                .help("Allow symlink to files/folders outside root directory"),
+        )
+        .arg(
             Arg::new("allow-archive")
                 .env("DUFS_ALLOW_ARCHIVE")
 				.hide_env(true)
@@ -156,14 +155,6 @@ pub fn build_cli() -> Command {
                 .long("allow-hash")
                 .action(ArgAction::SetTrue)
                 .help("Allow ?hash query to get file sha256 hash"),
-        )
-        .arg(
-            Arg::new("external-symlinks")
-                .env("DUFS_EXTERNAL_SYMLINKS")
-				.hide_env(true)
-                .long("external-symlinks")
-                .action(ArgAction::SetTrue)
-                .help("Follow symlinks to targets outside the serve root"),
         )
         .arg(
             Arg::new("enable-cors")
@@ -233,16 +224,6 @@ pub fn build_cli() -> Command {
                 .help("Set zip compress level [default: low]")
         )
         .arg(
-            Arg::new("set")
-                .env("DUFS_SET")
-                .hide_env(true)
-                .long("set")
-                .value_name("key=value")
-                .action(ArgAction::Append)
-                .value_delimiter(',')
-                .help("Set advanced options, e.g. --set sort=mtime --set order=desc (`--set help` to list)"),
-        )
-        .arg(
             Arg::new("completions")
                 .long("completions")
                 .value_name("shell")
@@ -278,117 +259,6 @@ pub fn print_completions<G: Generator>(gen: G, cmd: &mut Command) {
     generate(gen, cmd, cmd.get_name().to_string(), &mut std::io::stdout());
 }
 
-pub const DEFAULT_TOKEN_EXPIRATION: Duration = Duration::from_secs(60 * 60 * 24 * 3);
-pub const DEFAULT_DIGEST_AUTH_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 1;
-pub const DEFAULT_EDIT_MAX_SIZE: u64 = 4 * 1024 * 1024;
-pub const DEFAULT_RESUMABLE_UPLOAD_MIN_SIZE: u64 = 20 * 1024 * 1024;
-pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum SortBy {
-    #[default]
-    Name,
-    Mtime,
-    Size,
-}
-
-impl std::str::FromStr for SortBy {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "name" => Ok(Self::Name),
-            "mtime" => Ok(Self::Mtime),
-            "size" => Ok(Self::Size),
-            _ => bail!("Invalid sort `{s}`, expected one of: name, mtime, size"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum SortOrder {
-    #[default]
-    Asc,
-    Desc,
-}
-
-impl std::str::FromStr for SortOrder {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "asc" => Ok(Self::Asc),
-            "desc" => Ok(Self::Desc),
-            _ => bail!("Invalid order `{s}`, expected one of: asc, desc"),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, SmartDefault, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-#[serde(rename_all = "kebab-case")]
-pub struct AdvancedSettings {
-    pub sort: SortBy,
-    pub order: SortOrder,
-    #[serde(
-        default = "default_token_expiration",
-        deserialize_with = "deserialize_duration"
-    )]
-    #[default(default_token_expiration())]
-    pub token_expiration: Duration,
-    #[serde(
-        default = "default_digest_auth_timeout",
-        deserialize_with = "deserialize_duration"
-    )]
-    #[default(default_digest_auth_timeout())]
-    pub digest_auth_timeout: Duration,
-    #[serde(default = "default_upload_concurrency")]
-    #[default(default_upload_concurrency())]
-    pub upload_concurrency: usize,
-    #[serde(
-        default = "default_edit_max_size",
-        deserialize_with = "deserialize_size"
-    )]
-    #[default(default_edit_max_size())]
-    pub edit_max_size: u64,
-    #[serde(
-        default = "default_resumable_upload_min_size",
-        deserialize_with = "deserialize_size"
-    )]
-    #[default(default_resumable_upload_min_size())]
-    pub resumable_upload_min_size: u64,
-    #[serde(default)]
-    pub search_max_results: usize,
-    #[serde(default)]
-    pub search_max_entries: usize,
-    #[serde(
-        default = "default_search_timeout",
-        deserialize_with = "deserialize_duration_allow_zero"
-    )]
-    #[default(default_search_timeout())]
-    pub search_timeout: Duration,
-    #[serde(default = "default_max_connections")]
-    #[default(default_max_connections())]
-    pub max_connections: usize,
-    #[serde(
-        default = "default_header_read_timeout",
-        deserialize_with = "deserialize_duration_allow_zero"
-    )]
-    #[default(default_header_read_timeout())]
-    pub header_read_timeout: Duration,
-    #[serde(
-        default = "default_tls_handshake_timeout",
-        deserialize_with = "deserialize_duration_allow_zero"
-    )]
-    #[default(default_tls_handshake_timeout())]
-    pub tls_handshake_timeout: Duration,
-}
-
 #[derive(Debug, Deserialize, SmartDefault, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -413,12 +283,11 @@ pub struct Args {
     pub hidden: Vec<String>,
     #[serde(deserialize_with = "deserialize_access_control")]
     pub auth: AccessControl,
-    pub tokengen_secret: Option<String>,
     pub allow_all: bool,
     pub allow_upload: bool,
     pub allow_delete: bool,
     pub allow_search: bool,
-    pub external_symlinks: bool,
+    pub allow_symlink: bool,
     pub allow_archive: bool,
     pub allow_hash: bool,
     pub render_index: bool,
@@ -432,8 +301,6 @@ pub struct Args {
     pub http_logger: HttpLogger,
     pub log_file: Option<PathBuf>,
     pub compress: Compress,
-    #[serde(default)]
-    pub set: AdvancedSettings,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
 }
@@ -450,10 +317,6 @@ impl Args {
             let contents = std::fs::read_to_string(config_path)
                 .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
             args = serde_saphyr::from_str(&contents)
-                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
-            check_legacy_advanced_keys(&contents)
-                .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
-            check_removed_keys(&contents)
                 .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
         }
 
@@ -504,13 +367,6 @@ impl Args {
             args.auth = AccessControl::new(&rules)?;
         }
 
-        if let Some(secret) = matches.get_one::<String>("tokengen-secret") {
-            args.tokengen_secret = Some(secret.clone());
-        }
-        if let Some(secret) = args.tokengen_secret.as_deref() {
-            args.auth.set_tokengen_secret(secret)?;
-        }
-
         if !args.allow_all {
             args.allow_all = matches.get_flag("allow-all");
         }
@@ -526,8 +382,8 @@ impl Args {
         if !args.allow_search {
             args.allow_search = allow_all || matches.get_flag("allow-search");
         }
-        if !args.external_symlinks {
-            args.external_symlinks = matches.get_flag("external-symlinks");
+        if !args.allow_symlink {
+            args.allow_symlink = allow_all || matches.get_flag("allow-symlink");
         }
         if !args.allow_hash {
             args.allow_hash = allow_all || matches.get_flag("allow-hash");
@@ -595,16 +451,6 @@ impl Args {
         {
             args.tls_cert = None;
             args.tls_key = None;
-        }
-
-        if let Some(settings) = matches.get_many::<String>("set") {
-            for setting in settings {
-                apply_setting(&mut args, setting)?;
-            }
-        }
-
-        if args.set.upload_concurrency == 0 {
-            bail!("Invalid upload-concurrency `0`, expected a positive integer");
         }
 
         Ok(args)
@@ -700,413 +546,6 @@ impl Compress {
             Compress::High => CompressionLevel::best(),
         }
     }
-}
-
-pub fn print_settings_help() {
-    println!(
-        "\
-Advanced settings can be set with `--set key=value` (repeatable or comma-separated),
-`DUFS_SET=key=value,key2=value2`, or under the `set:` block in config.yaml.
-
-Available settings:
-  sort=<name|mtime|size>              Default directory listing sort [default: name]
-  order=<asc|desc>                    Default directory listing order [default: asc]
-  token-expiration=<duration>         Share token expiration [default: 3d]
-  digest-auth-timeout=<duration>      Digest auth nonce timeout [default: 1h]
-  upload-concurrency=<n>              Max concurrent browser uploads [default: 1]
-  edit-max-size=<size>                Max editable text file size [default: 4m]
-  resumable-upload-min-size=<size>    Min size to retain failed uploads for resuming [default: 20m]
-  search-max-results=<n>              Max search results returned; 0 for unlimited [default: 0]
-  search-max-entries=<n>              Max directory entries visited by a search; 0 for unlimited [default: 0]
-  search-timeout=<duration>           Max duration of a search; 0 for unlimited [default: 0]
-  max-connections=<n>                 Max simultaneous connections across all listeners; 0 for unlimited [default: 1024]
-  header-read-timeout=<duration>      Max duration to detect protocol and read HTTP/1 request headers; 0 to disable [default: 30s]
-  tls-handshake-timeout=<duration>    Max duration of TLS handshake; 0 to disable [default: 10s]
-
-Durations use units ms/s/m/h/d and may be combined, e.g. 3d, 8h, 5m30s.
-Sizes use units b/k/m/g/t (1024-based), e.g. 4m, 20m, 1g.
-Set max-connections, header-read-timeout, tls-handshake-timeout, search-max-results, search-max-entries, or search-timeout to 0 to disable that limit.
-When a configured search limit is reached, the search stops immediately and may return incomplete results."
-    );
-}
-
-fn apply_setting(args: &mut Args, setting: &str) -> Result<()> {
-    let setting = setting.trim();
-    let (key, value) = setting
-        .split_once('=')
-        .ok_or_else(|| anyhow!("Invalid --set `{setting}`, expected key=value"))?;
-    let key = key.trim();
-    let value = value.trim();
-    if key.is_empty() || value.is_empty() {
-        bail!("Invalid --set `{setting}`, expected key=value");
-    }
-    match key {
-        "sort" => args.set.sort = value.parse()?,
-        "order" => args.set.order = value.parse()?,
-        "token-expiration" => args.set.token_expiration = parse_duration(value)?,
-        "digest-auth-timeout" => args.set.digest_auth_timeout = parse_duration(value)?,
-        "upload-concurrency" => {
-            let concurrency: usize = value
-                .parse()
-                .with_context(|| format!("Invalid upload-concurrency `{value}`"))?;
-            if concurrency == 0 {
-                bail!("Invalid upload-concurrency `0`, expected a positive integer");
-            }
-            args.set.upload_concurrency = concurrency;
-        }
-        "edit-max-size" => args.set.edit_max_size = parse_size(value)?,
-        "resumable-upload-min-size" => args.set.resumable_upload_min_size = parse_size(value)?,
-        "search-max-results" => {
-            args.set.search_max_results = value
-                .parse()
-                .with_context(|| format!("Invalid search-max-results `{value}`"))?;
-        }
-        "search-max-entries" => {
-            args.set.search_max_entries = value
-                .parse()
-                .with_context(|| format!("Invalid search-max-entries `{value}`"))?;
-        }
-        "search-timeout" => args.set.search_timeout = parse_duration_allow_zero(value)?,
-        "max-connections" => {
-            args.set.max_connections = value
-                .parse()
-                .with_context(|| format!("Invalid max-connections `{value}`"))?;
-        }
-        "header-read-timeout" => {
-            args.set.header_read_timeout = parse_duration_allow_zero(value)?;
-        }
-        "tls-handshake-timeout" => {
-            args.set.tls_handshake_timeout = parse_duration_allow_zero(value)?;
-        }
-        _ => bail!("Unknown setting `{key}`. Run `dufs --set help` to list available settings"),
-    }
-    Ok(())
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct LegacyAdvancedKeys {
-    sort: Option<serde::de::IgnoredAny>,
-    order: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "token-expiration")]
-    token_expiration: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "digest-auth-timeout")]
-    digest_auth_timeout: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "upload-concurrency")]
-    upload_concurrency: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "edit-max-size")]
-    edit_max_size: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "resumable-upload-min-size")]
-    resumable_upload_min_size: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "search-max-results")]
-    search_max_results: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "search-max-entries")]
-    search_max_entries: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "search-timeout")]
-    search_timeout: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "max-connections")]
-    max_connections: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "header-read-timeout")]
-    header_read_timeout: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "tls-handshake-timeout")]
-    tls_handshake_timeout: Option<serde::de::IgnoredAny>,
-}
-
-fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
-    let legacy: LegacyAdvancedKeys = serde_saphyr::from_str(contents)?;
-    let mut keys = vec![];
-    if legacy.sort.is_some() {
-        keys.push("sort");
-    }
-    if legacy.order.is_some() {
-        keys.push("order");
-    }
-    if legacy.token_expiration.is_some() {
-        keys.push("token-expiration");
-    }
-    if legacy.digest_auth_timeout.is_some() {
-        keys.push("digest-auth-timeout");
-    }
-    if legacy.upload_concurrency.is_some() {
-        keys.push("upload-concurrency");
-    }
-    if legacy.edit_max_size.is_some() {
-        keys.push("edit-max-size");
-    }
-    if legacy.resumable_upload_min_size.is_some() {
-        keys.push("resumable-upload-min-size");
-    }
-    if legacy.search_max_results.is_some() {
-        keys.push("search-max-results");
-    }
-    if legacy.search_max_entries.is_some() {
-        keys.push("search-max-entries");
-    }
-    if legacy.search_timeout.is_some() {
-        keys.push("search-timeout");
-    }
-    if legacy.max_connections.is_some() {
-        keys.push("max-connections");
-    }
-    if legacy.header_read_timeout.is_some() {
-        keys.push("header-read-timeout");
-    }
-    if legacy.tls_handshake_timeout.is_some() {
-        keys.push("tls-handshake-timeout");
-    }
-    if !keys.is_empty() {
-        bail!(
-            "Advanced settings must be placed under `set:` in config.yaml, found top-level keys: {}",
-            keys.join(", ")
-        );
-    }
-    Ok(())
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct RemovedKeys {
-    #[serde(rename = "allow-symlink")]
-    allow_symlink: Option<serde::de::IgnoredAny>,
-}
-
-fn check_removed_keys(contents: &str) -> Result<()> {
-    let removed: RemovedKeys = serde_saphyr::from_str(contents)?;
-    if removed.allow_symlink.is_some() {
-        bail!("`allow-symlink` has been removed, use `external-symlinks` instead");
-    }
-    Ok(())
-}
-
-fn parse_duration(value: &str) -> Result<Duration> {
-    let total = parse_duration_parts(value)?;
-    if total.is_zero() {
-        bail!(
-            "Invalid duration `{}`, duration must be greater than zero",
-            value.trim()
-        );
-    }
-    Ok(total)
-}
-
-fn parse_duration_allow_zero(value: &str) -> Result<Duration> {
-    if value.trim() == "0" {
-        return Ok(Duration::ZERO);
-    }
-    parse_duration_parts(value)
-}
-
-fn parse_duration_parts(value: &str) -> Result<Duration> {
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("Invalid duration, expected e.g. 3d, 8h, 5m30s");
-    }
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    let mut total = Duration::ZERO;
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if start == i {
-            bail!("Invalid duration `{value}`, expected e.g. 3d, 8h, 5m30s");
-        }
-        let num: u64 = value[start..i]
-            .parse()
-            .with_context(|| format!("Invalid duration `{value}`"))?;
-        let unit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        let unit = value[unit_start..i].to_ascii_lowercase();
-        let component = match unit.as_str() {
-            "ms" => Duration::from_millis(num),
-            "s" => Duration::from_secs(num),
-            "m" => Duration::from_secs(
-                num.checked_mul(60)
-                    .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?,
-            ),
-            "h" => Duration::from_secs(
-                num.checked_mul(60 * 60)
-                    .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?,
-            ),
-            "d" => Duration::from_secs(
-                num.checked_mul(60 * 60 * 24)
-                    .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?,
-            ),
-            "" => bail!("Invalid duration `{value}`, missing unit (expected ms, s, m, h, d)"),
-            _ => {
-                bail!("Invalid duration `{value}`, unknown unit `{unit}` (expected ms, s, m, h, d)")
-            }
-        };
-        total = total
-            .checked_add(component)
-            .ok_or_else(|| anyhow!("Invalid duration `{value}`, value is too large"))?;
-    }
-    Ok(total)
-}
-
-fn parse_size(value: &str) -> Result<u64> {
-    let value = value.trim();
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == 0 {
-        bail!("Invalid size `{value}`, expected e.g. 4m, 20m, 1g");
-    }
-    let num: u64 = value[..i]
-        .parse()
-        .with_context(|| format!("Invalid size `{value}`"))?;
-    let unit = value[i..].to_ascii_lowercase();
-    let factor = match unit.as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
-        _ => bail!("Invalid size `{value}`, unknown unit `{unit}` (expected b, k, m, g, t)"),
-    };
-    num.checked_mul(factor)
-        .ok_or_else(|| anyhow!("Invalid size `{value}`, value is too large"))
-}
-
-fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value: String = Deserialize::deserialize(deserializer)?;
-    parse_duration(&value).map_err(serde::de::Error::custom)
-}
-
-fn deserialize_duration_allow_zero<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct DurationVisitor;
-
-    impl serde::de::Visitor<'_> for DurationVisitor {
-        type Value = Duration;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a duration string (e.g. 30s) or 0")
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            parse_duration_allow_zero(value).map_err(serde::de::Error::custom)
-        }
-
-        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            if value == 0 {
-                Ok(Duration::ZERO)
-            } else {
-                Err(serde::de::Error::custom(
-                    "duration must be a string with a unit (e.g. 30s), or 0",
-                ))
-            }
-        }
-
-        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            if value == 0 {
-                Ok(Duration::ZERO)
-            } else {
-                Err(serde::de::Error::custom(
-                    "duration must be a string with a unit (e.g. 30s), or 0",
-                ))
-            }
-        }
-    }
-
-    deserializer.deserialize_any(DurationVisitor)
-}
-
-fn deserialize_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct SizeVisitor;
-
-    impl serde::de::Visitor<'_> for SizeVisitor {
-        type Value = u64;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a size string (e.g. 4m) or byte count")
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            parse_size(value).map_err(serde::de::Error::custom)
-        }
-
-        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(value)
-        }
-
-        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            if value < 0 {
-                Err(serde::de::Error::custom("size must not be negative"))
-            } else {
-                Ok(value as u64)
-            }
-        }
-    }
-
-    deserializer.deserialize_any(SizeVisitor)
-}
-
-fn default_token_expiration() -> Duration {
-    DEFAULT_TOKEN_EXPIRATION
-}
-
-fn default_digest_auth_timeout() -> Duration {
-    DEFAULT_DIGEST_AUTH_TIMEOUT
-}
-
-fn default_upload_concurrency() -> usize {
-    DEFAULT_UPLOAD_CONCURRENCY
-}
-
-fn default_edit_max_size() -> u64 {
-    DEFAULT_EDIT_MAX_SIZE
-}
-
-fn default_resumable_upload_min_size() -> u64 {
-    DEFAULT_RESUMABLE_UPLOAD_MIN_SIZE
-}
-
-fn default_search_timeout() -> Duration {
-    Duration::ZERO
-}
-
-fn default_max_connections() -> usize {
-    DEFAULT_MAX_CONNECTIONS
-}
-
-fn default_header_read_timeout() -> Duration {
-    DEFAULT_HEADER_READ_TIMEOUT
-}
-
-fn default_tls_handshake_timeout() -> Duration {
-    DEFAULT_TLS_HANDSHAKE_TIMEOUT
 }
 
 fn deserialize_bind_addrs<'de, D>(deserializer: D) -> Result<Vec<BindAddr>, D::Error>
@@ -1221,15 +660,6 @@ mod tests {
         assert_eq!(args.serve_path, cwd);
         assert_eq!(args.port, default_port());
         assert_eq!(args.addrs, default_addrs());
-        assert_eq!(args.set.search_max_results, 0);
-        assert_eq!(args.set.search_max_entries, 0);
-        assert_eq!(args.set.search_timeout, Duration::ZERO);
-        assert_eq!(args.set.max_connections, DEFAULT_MAX_CONNECTIONS);
-        assert_eq!(args.set.header_read_timeout, DEFAULT_HEADER_READ_TIMEOUT);
-        assert_eq!(
-            args.set.tls_handshake_timeout,
-            DEFAULT_TLS_HANDSHAKE_TIMEOUT
-        );
     }
 
     #[test]
@@ -1337,351 +767,5 @@ hidden:
             ]
         );
         assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
-    }
-
-    #[test]
-    fn test_advanced_settings_from_cli() {
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec![
-                "",
-                "--set",
-                "sort=mtime",
-                "--set",
-                "order=desc",
-                "--set",
-                "token-expiration=1d12h",
-                "--set",
-                "digest-auth-timeout=45m",
-                "--set",
-                "upload-concurrency=4",
-                "--set",
-                "edit-max-size=8m",
-                "--set",
-                "resumable-upload-min-size=1g",
-                "--set",
-                "search-max-results=1000",
-                "--set",
-                "search-max-entries=100000",
-                "--set",
-                "search-timeout=30s",
-                "--set",
-                "max-connections=2048",
-                "--set",
-                "header-read-timeout=45s",
-                "--set",
-                "tls-handshake-timeout=5s",
-            ])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.set.sort, SortBy::Mtime);
-        assert_eq!(args.set.order, SortOrder::Desc);
-        assert_eq!(args.set.token_expiration, Duration::from_secs(36 * 60 * 60));
-        assert_eq!(args.set.digest_auth_timeout, Duration::from_secs(45 * 60));
-        assert_eq!(args.set.upload_concurrency, 4);
-        assert_eq!(args.set.edit_max_size, 8 * 1024 * 1024);
-        assert_eq!(args.set.resumable_upload_min_size, 1024 * 1024 * 1024);
-        assert_eq!(args.set.search_max_results, 1000);
-        assert_eq!(args.set.search_max_entries, 100000);
-        assert_eq!(args.set.search_timeout, Duration::from_secs(30));
-        assert_eq!(args.set.max_connections, 2048);
-        assert_eq!(args.set.header_read_timeout, Duration::from_secs(45));
-        assert_eq!(args.set.tls_handshake_timeout, Duration::from_secs(5));
-    }
-
-    #[test]
-    fn test_advanced_settings_comma_and_last_wins() {
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec![
-                "",
-                "--set",
-                "sort=size,order=desc",
-                "--set",
-                "sort=name",
-            ])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.set.sort, SortBy::Name);
-        assert_eq!(args.set.order, SortOrder::Desc);
-    }
-
-    #[test]
-    fn test_advanced_settings_from_config_file() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file
-            .write_str(
-                r#"
-set:
-  sort: mtime
-  order: desc
-  token-expiration: 5m30s
-  digest-auth-timeout: 30m
-  upload-concurrency: 3
-  edit-max-size: 2m
-  resumable-upload-min-size: 1024
-  search-max-results: 1500
-  search-max-entries: 50000
-  search-timeout: 10s
-  max-connections: 300
-  header-read-timeout: 20s
-  tls-handshake-timeout: 3s
-"#,
-            )
-            .unwrap();
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.set.sort, SortBy::Mtime);
-        assert_eq!(args.set.order, SortOrder::Desc);
-        assert_eq!(args.set.token_expiration, Duration::from_secs(330));
-        assert_eq!(args.set.digest_auth_timeout, Duration::from_secs(30 * 60));
-        assert_eq!(args.set.upload_concurrency, 3);
-        assert_eq!(args.set.edit_max_size, 2 * 1024 * 1024);
-        assert_eq!(args.set.resumable_upload_min_size, 1024);
-        assert_eq!(args.set.search_max_results, 1500);
-        assert_eq!(args.set.search_max_entries, 50000);
-        assert_eq!(args.set.search_timeout, Duration::from_secs(10));
-        assert_eq!(args.set.max_connections, 300);
-        assert_eq!(args.set.header_read_timeout, Duration::from_secs(20));
-        assert_eq!(args.set.tls_handshake_timeout, Duration::from_secs(3));
-    }
-
-    #[test]
-    fn test_advanced_settings_override_config_file() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file
-            .write_str(
-                r#"
-set:
-  sort: mtime
-  upload-concurrency: 3
-  search-max-results: 100
-  search-timeout: 5s
-  max-connections: 10
-  header-read-timeout: 5s
-  tls-handshake-timeout: 2s
-"#,
-            )
-            .unwrap();
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec![
-                "",
-                "-c",
-                &config_file.to_string_lossy(),
-                "--set",
-                "sort=size",
-                "--set",
-                "upload-concurrency=5",
-                "--set",
-                "search-max-results=0",
-                "--set",
-                "search-timeout=0",
-                "--set",
-                "max-connections=0",
-                "--set",
-                "header-read-timeout=0",
-                "--set",
-                "tls-handshake-timeout=0",
-            ])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.set.sort, SortBy::Size);
-        assert_eq!(args.set.upload_concurrency, 5);
-        assert_eq!(args.set.search_max_results, 0);
-        assert_eq!(args.set.search_timeout, Duration::ZERO);
-        assert_eq!(args.set.max_connections, 0);
-        assert_eq!(args.set.header_read_timeout, Duration::ZERO);
-        assert_eq!(args.set.tls_handshake_timeout, Duration::ZERO);
-    }
-
-    #[test]
-    fn test_advanced_settings_legacy_top_level_keys_rejected() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file
-            .write_str(
-                r#"
-sort: mtime
-token-expiration: 1h
-search-max-results: 100
-max-connections: 10
-header-read-timeout: 10s
-tls-handshake-timeout: 5s
-"#,
-            )
-            .unwrap();
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let err = Args::parse(matches).unwrap_err();
-        let message = format!("{err:#}");
-        assert!(message.contains("`set:`"), "{message}");
-        assert!(message.contains("sort"), "{message}");
-        assert!(message.contains("token-expiration"), "{message}");
-        assert!(message.contains("search-max-results"), "{message}");
-        assert!(message.contains("max-connections"), "{message}");
-        assert!(message.contains("header-read-timeout"), "{message}");
-        assert!(message.contains("tls-handshake-timeout"), "{message}");
-    }
-
-    #[test]
-    fn test_advanced_settings_unknown_key_in_config_rejected() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file
-            .write_str(
-                r#"
-set:
-  unknown: 1
-"#,
-            )
-            .unwrap();
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        assert!(Args::parse(matches).is_err());
-    }
-
-    #[test]
-    fn test_external_symlinks_option() {
-        let cli = build_cli();
-        let matches = cli.try_get_matches_from(vec!["", "-A"]).unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert!(!args.external_symlinks);
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "--external-symlinks"])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert!(args.external_symlinks);
-    }
-
-    #[test]
-    fn test_external_symlinks_config() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file.write_str("external-symlinks: true\n").unwrap();
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert!(args.external_symlinks);
-
-        config_file.write_str("allow-symlink: true\n").unwrap();
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let err = Args::parse(matches).unwrap_err();
-        let message = format!("{err:#}");
-        assert!(message.contains("external-symlinks"), "{message}");
-    }
-
-    #[test]
-    fn test_tokengen_secret_from_cli_and_config() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file
-            .write_str("tokengen-secret: config-secret\n")
-            .unwrap();
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret.as_deref(), Some("config-secret"));
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec![
-                "",
-                "-c",
-                &config_file.to_string_lossy(),
-                "--tokengen-secret",
-                "cli-secret",
-            ])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret.as_deref(), Some("cli-secret"));
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "--tokengen-secret", "cli-secret"])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret.as_deref(), Some("cli-secret"));
-
-        let cli = build_cli();
-        let matches = cli.try_get_matches_from(vec![""]).unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.tokengen_secret, None);
-    }
-
-    #[test]
-    fn test_tokengen_secret_empty_rejected() {
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "--tokengen-secret", ""])
-            .unwrap();
-        assert!(Args::parse(matches).is_err());
-
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        config_file.write_str("tokengen-secret: \"\"\n").unwrap();
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        assert!(Args::parse(matches).is_err());
-    }
-
-    #[test]
-    fn test_advanced_settings_invalid() {
-        for setting in [
-            "sort=invalid",
-            "order=invalid",
-            "token-expiration=3",
-            "token-expiration=0s",
-            "token-expiration=3x",
-            "digest-auth-timeout=bad",
-            "upload-concurrency=0",
-            "edit-max-size=4x",
-            "resumable-upload-min-size=-1m",
-            "search-max-results=-1",
-            "search-max-results=abc",
-            "search-max-entries=abc",
-            "search-timeout=3",
-            "search-timeout=bad",
-            "max-connections=abc",
-            "max-connections=-1",
-            "header-read-timeout=3",
-            "header-read-timeout=bad",
-            "tls-handshake-timeout=3",
-            "tls-handshake-timeout=bad",
-            "unknown=value",
-            "without-equals",
-        ] {
-            let cli = build_cli();
-            let matches = cli
-                .try_get_matches_from(vec!["", "--set", setting])
-                .unwrap();
-            assert!(
-                Args::parse(matches).is_err(),
-                "expected `{setting}` to be rejected"
-            );
-        }
     }
 }
