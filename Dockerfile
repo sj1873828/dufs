@@ -6,6 +6,10 @@ FROM --platform=linux/amd64 messense/rust-musl-cross:aarch64-musl AS arm64
 COPY . .
 RUN cargo install --path . --root /
 
+FROM --platform=linux/amd64 messense/rust-musl-cross:armv7-musleabihf AS arm
+COPY . .
+RUN cargo install --path . --root /
+
 FROM ${TARGETARCH} AS builder
 
 FROM scratch
